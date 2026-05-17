@@ -1,0 +1,205 @@
+name: SWE-AF Factory Build
+
+# ============================================================================
+# Triggered by:
+#   * workflow_dispatch        — manual / chat-Ariel via Actions UI
+#   * repository_dispatch      — Supabase swe_af_dispatch() function (canonical)
+#
+# Architecture (memory #13 DEFAULT INFRA SUPABASE+GHA ONLY, May17 reinforced):
+#   chat / MCP
+#     → public.swe_af_dispatch(target_repo, goal, ...)
+#     → extensions.http POST /repos/breverdbidder/SWE-AF/dispatches
+#     → this workflow
+#     → docker compose (AgentField control-plane + swe-agent on ubuntu runner)
+#     → POST http://localhost:8080/api/v1/execute/async/swe-planner.build
+#     → poll until succeeded/failed, mirror artifacts to Supabase as we go
+#     → PATCH public.swe_af_builds with final status + pr_url
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'uuid of swe_af_builds row (omit to insert a fresh one)'
+        required: false
+        type: string
+      target_repo:
+        description: 'owner/repo to build (default: this fork)'
+        required: true
+        type: string
+        default: 'breverdbidder/SWE-AF'
+      goal:
+        description: 'Build goal (natural language)'
+        required: true
+        type: string
+      runtime:
+        description: 'claude_code | open_code | codex'
+        required: false
+        type: string
+        default: 'claude_code'
+      models_config:
+        description: 'JSON map of role→model (default override is fine)'
+        required: false
+        type: string
+        default: '{"default":"claude-sonnet-4-5","coder":"claude-opus-4-7","qa":"claude-haiku-4-5","reviewer":"claude-haiku-4-5"}'
+  repository_dispatch:
+    types: [swe-af-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swe-af-build-${{ github.event.inputs.build_id || github.event.client_payload.build_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Run SWE-AF factory on ${{ github.event.inputs.target_repo || github.event.client_payload.target_repo }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330   # 5h30m — leaves buffer below the 6h GHA hard cap
+    env:
+      BUILD_ID:        ${{ github.event.inputs.build_id     || github.event.client_payload.build_id }}
+      TARGET_REPO:     ${{ github.event.inputs.target_repo  || github.event.client_payload.target_repo }}
+      GOAL:            ${{ github.event.inputs.goal         || github.event.client_payload.goal }}
+      RUNTIME:         ${{ github.event.inputs.runtime      || github.event.client_payload.runtime || 'claude_code' }}
+      MODELS_CONFIG:   ${{ github.event.inputs.models_config || toJSON(github.event.client_payload.models_config) }}
+      SUPABASE_URL:           ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY:   ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      EVEREST_GH_PAT:         ${{ secrets.EVEREST_GH_PAT }}
+
+    steps:
+      - name: Checkout SWE-AF fork
+        uses: actions/checkout@v4
+
+      - name: Pre-flight — required secrets present
+        run: |
+          missing=()
+          [ -n "$SUPABASE_URL" ]            || missing+=(SUPABASE_URL)
+          [ -n "$SUPABASE_SERVICE_KEY" ]    || missing+=(SUPABASE_SERVICE_ROLE_KEY)
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || missing+=(CLAUDE_CODE_OAUTH_TOKEN)
+          [ -n "$EVEREST_GH_PAT" ]          || missing+=(EVEREST_GH_PAT)
+          [ -n "$BUILD_ID" ]                || missing+=(BUILD_ID)
+          [ -n "$GOAL" ]                    || missing+=(GOAL)
+          if [ ${#missing[@]} -ne 0 ]; then
+            echo "::error::Missing required secrets/inputs: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Mark build running + capture gha_run_id
+        run: |
+          curl -fsS -X PATCH \
+            "$SUPABASE_URL/rest/v1/swe_af_builds?id=eq.$BUILD_ID" \
+            -H "apikey: $SUPABASE_SERVICE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            --data "$(jq -nc --arg run "$GITHUB_RUN_ID" \
+              '{gha_run_id: $run, started_at: (now | todate), status: "running"}')"
+
+      - name: Build .env for docker compose
+        run: |
+          umask 077
+          {
+            echo "CLAUDE_CODE_OAUTH_TOKEN=$CLAUDE_CODE_OAUTH_TOKEN"
+            echo "GH_TOKEN=$EVEREST_GH_PAT"
+            echo "SWE_DEFAULT_RUNTIME=$RUNTIME"
+            echo "SWE_AF_CHECKPOINT_BACKEND=supabase"
+            echo "SWE_AF_SUPABASE_URL=$SUPABASE_URL"
+            echo "SWE_AF_SUPABASE_SERVICE_KEY=$SUPABASE_SERVICE_KEY"
+            echo "SWE_AF_BUILD_ID=$BUILD_ID"
+          } > .env
+
+      - name: Start AgentField + SWE-AF
+        run: |
+          docker compose up -d control-plane swe-agent
+          # Wait up to 120s for the swe-planner node to register
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8080/api/v1/nodes 2>/dev/null | grep -q swe-planner; then
+              echo "swe-planner registered after ${i}*2 s"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://localhost:8080/api/v1/nodes | jq
+
+      - name: Dispatch build to AgentField
+        id: dispatch
+        run: |
+          PAYLOAD=$(jq -nc \
+            --arg goal "$GOAL" \
+            --arg target "$TARGET_REPO" \
+            --argjson models "$MODELS_CONFIG" \
+            '{
+              goal: $goal,
+              target_repo: $target,
+              models: $models,
+              enable_learning: true,
+              build_id: env.BUILD_ID
+            }')
+          EXEC=$(curl -fsS -X POST \
+            http://localhost:8080/api/v1/execute/async/swe-planner.build \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" | jq -r .execution_id)
+          if [ -z "$EXEC" ] || [ "$EXEC" = "null" ]; then
+            echo "::error::AgentField did not return an execution_id"
+            exit 1
+          fi
+          echo "execution_id=$EXEC" >> "$GITHUB_OUTPUT"
+          echo "Started AgentField execution: $EXEC"
+
+      - name: Poll until terminal state
+        id: poll
+        run: |
+          EXEC='${{ steps.dispatch.outputs.execution_id }}'
+          DEADLINE=$(( $(date +%s) + 18000 ))   # 5 hour cap (workflow cap is 5h30m)
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            STATUS=$(curl -fsS "http://localhost:8080/api/v1/executions/$EXEC" | jq -r .status)
+            echo "[$(date -u +%FT%TZ)] execution=$EXEC status=$STATUS"
+            case "$STATUS" in
+              succeeded|failed|cancelled) break ;;
+            esac
+            sleep 30
+          done
+          curl -fsS "http://localhost:8080/api/v1/executions/$EXEC" > /tmp/exec_result.json
+          FINAL_STATUS=$(jq -r .status /tmp/exec_result.json)
+          echo "final_status=$FINAL_STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Post final state to Supabase
+        if: always()
+        run: |
+          [ -f /tmp/exec_result.json ] || echo '{"status":"failed"}' > /tmp/exec_result.json
+          STATUS=$(jq -r .status /tmp/exec_result.json)
+          PR_URL=$(jq -r '.output.pr_url // ""' /tmp/exec_result.json)
+          COST=$(jq -r '.output.cost_usd // 0' /tmp/exec_result.json)
+          FINAL=$( [ "$STATUS" = "succeeded" ] && echo "completed" || echo "failed" )
+          BODY=$(jq -nc \
+            --arg s "$FINAL" \
+            --arg pr "$PR_URL" \
+            --argjson cost "$COST" \
+            '{
+              status: $s,
+              finished_at: (now | todate),
+              cost_usd: $cost,
+              pr_url: ($pr | select(. != ""))
+            } | with_entries(select(.value != null))')
+          curl -fsS -X PATCH \
+            "$SUPABASE_URL/rest/v1/swe_af_builds?id=eq.$BUILD_ID" \
+            -H "apikey: $SUPABASE_SERVICE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            --data "$BODY"
+
+      - name: Upload .artifacts/ for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swe-af-artifacts-${{ env.BUILD_ID }}
+          path: .artifacts/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Compose down (best-effort)
+        if: always()
+        run: docker compose down -v || true
