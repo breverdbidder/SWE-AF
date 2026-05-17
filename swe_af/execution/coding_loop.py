@@ -74,7 +74,12 @@ def _load_iteration_state(artifacts_dir: str, issue_name: str, build_id: str = "
 
 
 def _save_artifact(artifacts_dir: str, iteration_id: str, name: str, data: dict) -> str:
-    """Save a structured result as a JSON artifact. Returns the file path."""
+    """Save a structured result as a JSON artifact. Returns the file path.
+
+    When ``SWE_AF_CHECKPOINT_BACKEND=supabase`` is set, the artifact is also
+    mirrored to ``public.swe_af_checkpoints`` via PostgREST. Mirror failures
+    never block the build (see ``swe_af.integrations.supabase_checkpoint``).
+    """
     if not artifacts_dir:
         return ""
     artifact_dir = os.path.join(artifacts_dir, "coding-loop", iteration_id)
@@ -82,6 +87,11 @@ def _save_artifact(artifacts_dir: str, iteration_id: str, name: str, data: dict)
     path = os.path.join(artifact_dir, f"{name}.json")
     with open(path, "w") as f:
         json.dump(data, f, indent=2, default=str)
+    try:
+        from swe_af.integrations.supabase_checkpoint import mirror_artifact
+        mirror_artifact(iteration_id=iteration_id, stage=name, payload=data)
+    except Exception:  # noqa: BLE001 — mirror is best-effort, never blocking
+        pass
     return path
 
 
